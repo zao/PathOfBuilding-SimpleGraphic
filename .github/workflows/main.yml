@@ -11,7 +11,7 @@ jobs:
         include:
           - platform: x64
             os: windows-latest
-            triplet: x64-windows
+            triplet: x64-windows-static-md
     runs-on: ${{ matrix.os }}
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
