@@ -254,13 +254,13 @@ target_link_libraries(SimpleGraphic
     Threads::Threads
     WebP::webpdecoder
     ZLIB::ZLIB
-    zstd::libzstd_shared
+    zstd::libzstd
 )
 
 install(FILES $<TARGET_RUNTIME_DLLS:SimpleGraphic> DESTINATION ".")
 install(TARGETS SimpleGraphic RUNTIME DESTINATION ".")
 
-if (WIN32)
+if (WIN32 AND NOT VCPKG_TARGET_TRIPLET MATCHES "-static")
     set(DEPS_DIR "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
 
     if (NOT VCPKG_TARGET_TRIPLET MATCHES "-release")

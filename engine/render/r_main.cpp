@@ -713,6 +713,11 @@ void r_renderer_c::Init(r_featureFlag_e features)
 		sys->Error("OpenGL initialisation failed");
 	}
 
+	// Clear early to avoid flash
+	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+	glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+	openGL->Swap();
+
 	// Get strings
 	st_vendor = (const char*)glGetString(GL_VENDOR);
 	st_renderer = (const char*)glGetString(GL_RENDERER);
