@@ -986,6 +986,7 @@ void r_renderer_c::PumpShaders()
 
 void r_renderer_c::BeginFrame()
 {
+	openGL->CheckSwapchain();
 	ImGui_ImplOpenGL3_NewFrame();
 	ImGui_ImplGlfw_NewFrame();
 	ImGui::NewFrame();

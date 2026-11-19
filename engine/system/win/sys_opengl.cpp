@@ -25,6 +25,7 @@ public:
 	// Interface
 	bool	Init(sys_glSet_s* set);
 	bool	Shutdown();
+	void	CheckSwapchain() override;
 	void	Swap();
 
 	void*	GetProc(const char* name);
@@ -32,10 +33,15 @@ public:
 	// Encapsulated
 	sys_openGL_c(sys_IMain* sysHnd);
 
+	bool CreateWindowSurface();
+
 	sys_main_c* sys;
 	EGLDisplay eglDisplay{};
+	EGLConfig eglConfig{};
 	EGLSurface eglSurface{};
 	EGLContext eglContext{};
+	EGLint fbWidth{};
+	EGLint fbHeight{};
 };
 
 sys_IOpenGL* sys_IOpenGL::GetHandle(sys_IMain* sysHnd)
@@ -53,15 +59,31 @@ sys_openGL_c::sys_openGL_c(sys_IMain* sysHnd)
 {
 }
 
+bool sys_openGL_c::CreateWindowSurface()
+{
+	auto* wnd = (GLFWwindow*)sys->video->GetWindowHandle();
+	HWND hwnd = glfwGetWin32Window(wnd);
+
+	const EGLint surfaceAttrs[]{EGL_NONE};
+	eglSurface = eglCreateWindowSurface(
+		eglDisplay,
+		eglConfig,
+		(EGLNativeWindowType)hwnd,
+		surfaceAttrs
+	);
+
+	eglQuerySurface(eglDisplay, eglSurface, EGL_WIDTH, &fbWidth);
+	eglQuerySurface(eglDisplay, eglSurface, EGL_WIDTH, &fbHeight);
+
+	return eglSurface != EGL_NO_SURFACE;
+}
+
 // ===================
 // System OpenGL Class
 // ===================
 
 bool sys_openGL_c::Init(sys_glSet_s* set)
 {
-	auto* wnd = (GLFWwindow*)sys->video->GetWindowHandle();
-	HWND hwnd = glfwGetWin32Window(wnd);
-
 	const EGLAttrib displayAttrs[]{
 		EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
 		EGL_NONE,
@@ -93,21 +115,13 @@ bool sys_openGL_c::Init(sys_glSet_s* set)
 		EGL_NONE,
 	};
 
-	EGLConfig eglConfig{};
 	EGLint numConfigs{};
 
 	if (!eglChooseConfig(eglDisplay, configAttrs, &eglConfig, 1, &numConfigs) || numConfigs == 0) {
 		return true;
 	}
 
-	const EGLint surfaceAttrs[]{ EGL_NONE };
-	eglSurface = eglCreateWindowSurface(
-		eglDisplay,
-		eglConfig,
-		(EGLNativeWindowType)hwnd,
-		surfaceAttrs
-	);
-	if (!eglSurface) {
+	if (!CreateWindowSurface()) {
 		return true;
 	}
 
@@ -137,9 +151,27 @@ bool sys_openGL_c::Init(sys_glSet_s* set)
 
 bool sys_openGL_c::Shutdown()
 {
-	eglDestroySurface(eglDisplay, eglSurface);
+	if (eglSurface != EGL_NO_SURFACE) {
+		eglDestroySurface(eglDisplay, eglSurface);
+	}
 	eglTerminate(eglDisplay);
 	return false;
+}
+
+void sys_openGL_c::CheckSwapchain()
+{
+	int newWidth{}, newHeight{};
+	glfwGetFramebufferSize((GLFWwindow*)sys->video->GetWindowHandle(), &newWidth, &newHeight);
+	if (newWidth > 0 && newHeight > 0) {
+		if (fbWidth != newWidth || fbHeight != newHeight) {
+			eglMakeCurrent(eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, eglContext);
+			if (eglSurface != EGL_NO_SURFACE) {
+				eglDestroySurface(eglDisplay, eglSurface);
+			}
+			CreateWindowSurface();
+			eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);
+		}
+	}
 }
 
 void sys_openGL_c::Swap()

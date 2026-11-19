@@ -28,6 +28,7 @@ public:
 
 	virtual	bool	Init(sys_glSet_s* set) = 0; // Initialise
 	virtual	bool	Shutdown() = 0;	// Shutdown
+	virtual void	CheckSwapchain() = 0; // Early frame check for resized surfaces
 	virtual	void	Swap() = 0; // Swap buffers
 
 	virtual void*	GetProc(const char* name) = 0; // Get extension function address
