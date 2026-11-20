@@ -302,7 +302,7 @@ endif ()
 
 # lcurl module
 
-set(LCURL_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/libs/Lua-cURLv3)
+set(LCURL_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/libs/lcurl)
 file(GLOB LCURL_SOURCES ${LCURL_SOURCE_DIR}/src/**.c)
 if (SG_STATIC_LUA_MODULES)
     add_library(lcurl STATIC)
