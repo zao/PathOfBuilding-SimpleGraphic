@@ -2115,6 +2115,35 @@ static int l_SetForeground(lua_State* L)
 // Library and API Initialisation
 // ==============================
 
+#if SIMPLEGRAPHIC_STATIC_MODULES
+extern "C"
+{
+	int luaopen_lcurl(lua_State *L);
+	int luaopen_lcurl_safe(lua_State *L);
+	int luaopen_socket_core(lua_State *L);
+	int luaopen_utf8(lua_State *L);
+}
+
+int PopulateLuaPreload(lua_State* L)
+{
+	lua_getglobal(L, "package");
+	lua_getfield(L, -1, "preload");
+
+	const auto RegisterPreload = [&](const char* modName, lua_CFunction openFun) {
+		lua_pushcfunction(L, openFun);
+		lua_setfield(L, -2, modName);
+	};
+	RegisterPreload("lcurl", luaopen_lcurl);
+	RegisterPreload("lcurl.safe", luaopen_lcurl_safe);
+	RegisterPreload("lua-utf8", luaopen_utf8);
+	RegisterPreload("socket", luaopen_socket_core);
+
+	lua_pop(L, 2);
+
+	return 1;
+}
+#endif
+
 #define ADDFUNC(n) lua_pushcclosure(L, l_##n, 0);lua_setglobal(L, #n);
 #define ADDFUNCCL(n, u) lua_pushcclosure(L, l_##n, u);lua_setglobal(L, #n);
 
@@ -2135,6 +2164,10 @@ int ui_main_c::InitAPI(lua_State* L)
 		lua_setfield(L, -2, "path");
 		lua_pop(L, 1);
 	}
+
+#if SIMPLEGRAPHIC_STATIC_MODULES
+	PopulateLuaPreload(L);
+#endif
 
 	// Callbacks
 	lua_newtable(L);		// Callbacks table

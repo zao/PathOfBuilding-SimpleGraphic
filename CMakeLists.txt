@@ -16,6 +16,14 @@ list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
 include(${PROJECT_SOURCE_DIR}/vcpkg/scripts/buildsystems/vcpkg.cmake)
 
+if (VCPKG_TARGET_TRIPLET MATCHES "-static")
+    set(SG_STATIC_DEPENDENCIES ON)
+else()
+    set(SG_STATIC_DEPENDENCIES OFF)
+endif()
+
+set(SG_STATIC_LUA_MODULES ${SG_STATIC_DEPENDENCIES})
+
 set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION ".")
 include(InstallRequiredSystemLibraries)
 
@@ -134,6 +142,7 @@ target_compile_definitions(SimpleGraphic
     "NOMINMAX"
     "SIMPLEGRAPHIC_EXPORTS"
     "UNICODE"
+    "SIMPLEGRAPHIC_STATIC_MODULES=$<BOOL:${SG_STATIC_LUA_MODULES}>"
 )
 
 target_compile_options(SimpleGraphic PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/MP>")
@@ -260,7 +269,7 @@ target_link_libraries(SimpleGraphic
 install(FILES $<TARGET_RUNTIME_DLLS:SimpleGraphic> DESTINATION ".")
 install(TARGETS SimpleGraphic RUNTIME DESTINATION ".")
 
-if (WIN32 AND NOT VCPKG_TARGET_TRIPLET MATCHES "-static")
+if (WIN32 AND NOT SG_STATIC_DEPENDENCIES)
     set(DEPS_DIR "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
 
     if (NOT VCPKG_TARGET_TRIPLET MATCHES "-release")
@@ -295,7 +304,14 @@ endif ()
 
 set(LCURL_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/libs/Lua-cURLv3)
 file(GLOB LCURL_SOURCES ${LCURL_SOURCE_DIR}/src/**.c)
-add_library(lcurl SHARED ${LCURL_SOURCES})
+if (SG_STATIC_LUA_MODULES)
+    add_library(lcurl STATIC)
+else()
+    add_library(lcurl MODULE)
+    target_compile_definitions(lcurl PRIVATE LUA_BUILD_AS_DLL LUA_LIB)
+endif()
+
+target_sources(lcurl PRIVATE ${LCURL_SOURCES})
 
 target_include_directories(lcurl
     PRIVATE
@@ -308,47 +324,65 @@ target_link_libraries(lcurl
     LuaJIT::LuaJIT
 )
 
-install(TARGETS lcurl RUNTIME DESTINATION ".")
-install(FILES $<TARGET_RUNTIME_DLLS:lcurl> DESTINATION ".")
+if (SG_STATIC_LUA_MODULES)
+    target_link_libraries(SimpleGraphic PRIVATE lcurl)
+else()
+    install(TARGETS lcurl RUNTIME DESTINATION ".")
+    install(FILES $<TARGET_RUNTIME_DLLS:lcurl> DESTINATION ".")
+endif()
+
 
 # luautf8 module
 
-add_library(lua-utf8 SHARED libs/luautf8/lutf8lib.c)
+set(LUTF8_SOURCES libs/luautf8/lutf8lib.c)
+if (SG_STATIC_LUA_MODULES)
+    add_library(lua-utf8 STATIC)
+else()
+    add_library(lua-utf8 MODULE)
+    target_compile_definitions(lua-utf8 PRIVATE LUA_BUILD_AS_DLL)
+endif()
 
-target_compile_definitions(lua-utf8
-    PRIVATE
-    LUA_BUILD_AS_DLL
-)
-
-target_include_directories(lua-utf8
-    PRIVATE
-)
+target_sources(lua-utf8 PRIVATE ${LUTF8_SOURCES})
 
 target_link_libraries(lua-utf8
     PRIVATE
     LuaJIT::LuaJIT
 )
 
-install(TARGETS lua-utf8 RUNTIME DESTINATION ".")
-install(FILES $<TARGET_RUNTIME_DLLS:lua-utf8> DESTINATION ".")
+if (SG_STATIC_LUA_MODULES)
+    target_link_libraries(SimpleGraphic PRIVATE lua-utf8)
+else()
+    install(TARGETS lua-utf8 RUNTIME DESTINATION ".")
+    install(FILES $<TARGET_RUNTIME_DLLS:lua-utf8> DESTINATION ".")
+endif()
+
 
 # luasocket module
 
-add_library(luasocket SHARED
-   "libs/luasocket/src/auxiliar.c"
-   "libs/luasocket/src/buffer.c"
-   "libs/luasocket/src/compat.c"
-   "libs/luasocket/src/except.c"
-   "libs/luasocket/src/inet.c"
-   "libs/luasocket/src/io.c"
-   "libs/luasocket/src/luasocket.c"
-   "libs/luasocket/src/options.c"
-   "libs/luasocket/src/select.c"
-   "libs/luasocket/src/tcp.c"
-   "libs/luasocket/src/timeout.c"
-   "libs/luasocket/src/udp.c"
-   "libs/luasocket/src/wsocket.c"
+set(LUASOCKET_SOURCES
+    "libs/luasocket/src/auxiliar.c"
+    "libs/luasocket/src/buffer.c"
+    "libs/luasocket/src/compat.c"
+    "libs/luasocket/src/except.c"
+    "libs/luasocket/src/inet.c"
+    "libs/luasocket/src/io.c"
+    "libs/luasocket/src/luasocket.c"
+    "libs/luasocket/src/options.c"
+    "libs/luasocket/src/select.c"
+    "libs/luasocket/src/tcp.c"
+    "libs/luasocket/src/timeout.c"
+    "libs/luasocket/src/udp.c"
+    "libs/luasocket/src/wsocket.c"
 )
+
+if (SG_STATIC_LUA_MODULES)
+    add_library(luasocket STATIC)
+    target_compile_definitions(luasocket PRIVATE "LUASOCKET_API=")
+else()
+    add_library(luasocket MODULE)
+endif()
+
+target_sources(luasocket PRIVATE ${LUASOCKET_SOURCES})
 
 target_include_directories(luasocket
     PRIVATE
@@ -362,23 +396,10 @@ target_link_libraries(luasocket
     ws2_32
 )
 
-set_target_properties( luasocket PROPERTIES OUTPUT_NAME "socket" ) 
-install(TARGETS luasocket RUNTIME DESTINATION ".")
-install(FILES $<TARGET_RUNTIME_DLLS:luasocket> DESTINATION ".")
-
-# lzip module
-
-add_library(lzip SHARED libs/LZip/lzip.cpp)
-
-target_include_directories(lzip
-    PRIVATE
-)
-
-target_link_libraries(lzip
-    PRIVATE
-    LuaJIT::LuaJIT
-    ZLIB::ZLIB
-)
-
-install(TARGETS lzip RUNTIME DESTINATION ".")
-install(FILES $<TARGET_RUNTIME_DLLS:lzip> DESTINATION ".")
+if (SG_STATIC_LUA_MODULES)
+    target_link_libraries(SimpleGraphic PRIVATE luasocket)
+else()
+    set_target_properties( luasocket PROPERTIES OUTPUT_NAME "socket" ) 
+    install(TARGETS luasocket RUNTIME DESTINATION ".")
+    install(FILES $<TARGET_RUNTIME_DLLS:luasocket> DESTINATION ".")
+endif()

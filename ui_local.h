@@ -15,6 +15,10 @@
 #define SOL_USING_CXX_LUAJIT 1
 #include <sol/sol.hpp>
 
+#if SIMPLEGRAPHIC_STATIC_MODULES
+int PopulateLuaPreload(lua_State* L);
+#endif
+
 #include "ui_console.h"
 #include "ui_debug.h"
 #include "ui_subscript.h"
