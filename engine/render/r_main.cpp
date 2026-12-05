@@ -19,8 +19,10 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <span>
 #include <vector>
 
+#include <absl/container/inlined_vector.h>
 #include <cmrc/cmrc.hpp>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
@@ -112,32 +114,38 @@ struct r_layerCmd_s {
 		COLOR,
 		QUAD,
 	} cmd;
+	uint32_t length;
 };
 
 struct r_layerCmdViewport_s {
-	r_layerCmd_s::Command cmd;
+	r_layerCmd_s header;
 	r_viewport_s viewport;
 };
 
 struct r_layerCmdBind_s {
-	r_layerCmd_s::Command cmd;
+	r_layerCmd_s header;
 	r_tex_c* tex;
 };
 
 struct r_layerCmdColor_s {
-	r_layerCmd_s::Command cmd;
+	r_layerCmd_s header;
 	col4_t col;
 };
 
 struct r_layerCmdQuad_s {
-	r_layerCmd_s::Command cmd;
-	struct {
-		float s[4];
-		float t[4];
-		float x[4];
-		float y[4];
-		int stackLayer;
-	} quad;
+	r_layerCmd_s header;
+	uint16_t stackLayer;
+
+	struct Vertex {
+		glm::vec2 xy;
+		glm::vec2 uv;
+	};
+
+	static size_t CalculateExtraSize(size_t quadCount) { return quadCount * 4 * sizeof(Vertex); }
+
+	size_t VertexCount() const { return (header.length - sizeof(r_layerCmdQuad_s)) / sizeof(Vertex); }
+	std::span<Vertex> Vertices() noexcept { return std::span((Vertex*)(this + 1), VertexCount()); }
+	std::span<const Vertex> Vertices() const noexcept { return std::span((const Vertex*)(this + 1), VertexCount()); }
 };
 #pragma pack(pop, r_layerCmd)
 
@@ -159,7 +167,7 @@ static size_t CommandSize(r_layerCmd_s::Command cmd, size_t extraSize = 0) {
 	case Tag::VIEWPORT: return sizeof(r_layerCmdViewport_s);
 	case Tag::BIND: return sizeof(r_layerCmdBind_s);
 	case Tag::COLOR: return sizeof(r_layerCmdColor_s);
-	case Tag::QUAD: return sizeof(r_layerCmdQuad_s);
+	case Tag::QUAD: return sizeof(r_layerCmdQuad_s) + extraSize;
 	default:
 		abort();
 	}
@@ -180,7 +188,7 @@ bool r_layer_c::GetNextCommand(r_layer_c::CmdHandle& handle)
 	if (handle.cmd == nullptr) {
 		return false;
 	}
-	handle.offset += (uint32_t)CommandSize(handle.cmd->cmd);
+	handle.offset += handle.cmd->length;
 	if (handle.offset >= cmdCursor) {
 		handle.cmd = nullptr;
 		return false;
@@ -196,6 +204,7 @@ r_layerCmd_s* r_layer_c::NewCommand(size_t size)
 		return nullptr;
 	}
 	auto *ret = (r_layerCmd_s*)(cmdStorage.data() + cmdCursor);
+	ret->length = size;
 	cmdCursor = cmdEnd;
 	++numCmd;
 	return ret;
@@ -204,7 +213,7 @@ r_layerCmd_s* r_layer_c::NewCommand(size_t size)
 void r_layer_c::SetViewport(r_viewport_s* viewport)
 {
 	if (auto* cmd = (r_layerCmdViewport_s*)NewCommand(CommandSize(r_layerCmd_s::VIEWPORT))) {
-		cmd->cmd = r_layerCmd_s::VIEWPORT;
+		cmd->header.cmd = r_layerCmd_s::VIEWPORT;
 		cmd->viewport = *viewport;
 	}
 }
@@ -212,7 +221,7 @@ void r_layer_c::SetViewport(r_viewport_s* viewport)
 void r_layer_c::Bind(r_tex_c* tex)
 {
 	if (auto* cmd = (r_layerCmdBind_s*)NewCommand(CommandSize(r_layerCmd_s::BIND))) {
-		cmd->cmd = r_layerCmd_s::BIND;
+		cmd->header.cmd = r_layerCmd_s::BIND;
 		cmd->tex = tex;
 	}
 }
@@ -220,27 +229,38 @@ void r_layer_c::Bind(r_tex_c* tex)
 void r_layer_c::Color(col4_t col)
 {
 	if (auto* cmd = (r_layerCmdColor_s*)NewCommand(CommandSize(r_layerCmd_s::COLOR))) {
-		cmd->cmd = r_layerCmd_s::COLOR;
+		cmd->header.cmd = r_layerCmd_s::COLOR;
 		Vector4Copy(col, cmd->col);
 	}
 }
 
 void r_layer_c::Quad(float s0, float t0, float x0, float y0, float s1, float t1, float x1, float y1, float s2, float t2, float x2, float y2, float s3, float t3, float x3, float y3, int stackLayer)
 {
-	if (auto* cmd = (r_layerCmdQuad_s*)NewCommand(CommandSize(r_layerCmd_s::QUAD))) {
-		cmd->cmd = r_layerCmd_s::QUAD;
-		cmd->quad.s[0] = s0; cmd->quad.s[1] = s1; cmd->quad.s[2] = s2; cmd->quad.s[3] = s3;
-		cmd->quad.t[0] = t0; cmd->quad.t[1] = t1; cmd->quad.t[2] = t2; cmd->quad.t[3] = t3;
-		cmd->quad.x[0] = x0; cmd->quad.x[1] = x1; cmd->quad.x[2] = x2; cmd->quad.x[3] = x3;
-		cmd->quad.y[0] = y0; cmd->quad.y[1] = y1; cmd->quad.y[2] = y2; cmd->quad.y[3] = y3;
-		cmd->quad.stackLayer = stackLayer;
+	if (auto* cmd = (r_layerCmdQuad_s*)NewCommand(CommandSize(r_layerCmd_s::QUAD, r_layerCmdQuad_s::CalculateExtraSize(1u)))) {
+		cmd->header.cmd = r_layerCmd_s::QUAD;
+		cmd->stackLayer = (uint16_t)stackLayer;
+		auto verts = cmd->Vertices();
+		verts[0] = {.xy{x0, y0}, .uv{s0, t0}};
+		verts[1] = {.xy{x1, y1}, .uv{s1, t1}};
+		verts[2] = {.xy{x2, y2}, .uv{s2, t2}};
+		verts[3] = {.xy{x3, y3}, .uv{s3, t3}};
+	}
+}
+
+void r_layer_c::Quads(std::span<const glm::vec2> xys, std::span<const glm::vec2> uvs, int stackLayer)
+{
+	if (auto* cmd = (r_layerCmdQuad_s*)NewCommand(CommandSize(r_layerCmd_s::QUAD, r_layerCmdQuad_s::CalculateExtraSize(xys.size() / 4)))) {
+		cmd->header.cmd = r_layerCmd_s::QUAD;
+		cmd->stackLayer = (uint16_t)stackLayer;
+		auto verts = cmd->Vertices();
+		std::ranges::copy(std::views::zip_transform([&](auto xy, auto uv) { return r_layerCmdQuad_s::Vertex{.xy = xy, .uv = uv}; }, xys, uvs), verts.begin());
 	}
 }
 
 struct Vertex {
-	float x, y;
-	float u, v;
-	float r, g, b, a;
+	glm::vec2 xy;
+	glm::vec2 uv;
+	glm::vec4 rgba;
 	float texId, stackIdx;
 };
 
@@ -306,9 +326,9 @@ void Batch::Execute(GLuint sharedVbo, size_t vertexBase)
 	auto dataOff = vertexBase * sizeof(Vertex);
 	auto dataSize = vertices.size() * sizeof(Vertex);
 	glBufferSubData(GL_ARRAY_BUFFER, dataOff, dataSize, dataPtr);
-	glVertexAttribPointer(xyAttr, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void const*)offsetof(Vertex, x));
-	glVertexAttribPointer(uvAttr, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void const*)offsetof(Vertex, u));
-	glVertexAttribPointer(tintAttr, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void const*)offsetof(Vertex, r));
+	glVertexAttribPointer(xyAttr, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void const*)offsetof(Vertex, xy));
+	glVertexAttribPointer(uvAttr, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void const*)offsetof(Vertex, uv));
+	glVertexAttribPointer(tintAttr, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void const*)offsetof(Vertex, rgba));
 	glVertexAttribPointer(texIdAttr, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void const*)offsetof(Vertex, texId));
 	glEnableVertexAttribArray(xyAttr);
 	glEnableVertexAttribArray(uvAttr);
@@ -391,7 +411,7 @@ struct AdjacentMergeStrategy : RenderStrategy {
 		} break;
 		case r_layerCmd_s::COLOR: {
 			auto* c = (r_layerCmdColor_s*)cmd;
-			std::copy_n(c->col, 4, tint_.data());
+			std::copy_n(c->col, 4, glm::value_ptr(tint_));
 		} break;
 		case r_layerCmd_s::QUAD: {
 			auto* c = (r_layerCmdQuad_s*)cmd;
@@ -399,14 +419,17 @@ struct AdjacentMergeStrategy : RenderStrategy {
 				// ImGui::Text("QUAD");
 			}
 
+			const auto vertsIn = c->Vertices();
+			const auto quadCount = vertsIn.size() / 4;
+
 			const auto vp = latchKey_.viewport;
 
-			// Cull the quad first before it influences any boundary cuts.
+			// Cull the quads first before they influences any boundary cuts.
 			if (!!renderer_->r_drawCull->intVal) {
-				const auto minX = *std::min_element(std::begin(c->quad.x), std::end(c->quad.x));
-				const auto maxX = *std::max_element(std::begin(c->quad.x), std::end(c->quad.x));
-				const auto minY = *std::min_element(std::begin(c->quad.y), std::end(c->quad.y));
-				const auto maxY = *std::max_element(std::begin(c->quad.y), std::end(c->quad.y));
+				const auto xRange = std::ranges::minmax(vertsIn, std::less<float>{}, [](auto&& v) { return v.xy.x; });
+				const auto yRange = std::ranges::minmax(vertsIn, std::less<float>{}, [](auto&& v) { return v.xy.y; });
+				const auto minX = xRange.min.xy.x, maxX = xRange.max.xy.x;
+				const auto minY = yRange.min.xy.y, maxY = yRange.max.xy.y;
 				const bool intersects = minX < vp.extent.x && maxX > 0.0f && minY < vp.extent.y && maxY > 0.0f;
 				if (!intersects)
 					break;
@@ -435,28 +458,26 @@ struct AdjacentMergeStrategy : RenderStrategy {
 				texSlot = std::distance(textures.begin(), texI);
 			}
 
-			Vertex quad[4]{};
-			for (int v = 0; v < 4; v++) {
-				auto& q = quad[v];
-				q.u = c->quad.s[v];
-				q.v = c->quad.t[v];
-				q.x = c->quad.x[v] + vp.lo.x;
-				q.y = c->quad.y[v] + vp.lo.y;
-				q.r = tint_[0];
-				q.g = tint_[1];
-				q.b = tint_[2];
-				q.a = tint_[3];
-				q.texId = (float)texSlot;
-				q.stackIdx = (float)c->quad.stackLayer;
-			}
+			absl::InlinedVector<Vertex, 4*4> vertsOut(vertsIn.size());
+			std::ranges::transform(vertsIn, vertsOut.begin(), [&](const r_layerCmdQuad_s::Vertex& src) -> Vertex {
+				return Vertex{
+					.xy{src.xy.x + vp.lo.x, src.xy.y + vp.lo.y},
+					.uv{src.uv.x, src.uv.y},
+					.rgba = tint_,
+					.texId = (float)texSlot,
+					.stackIdx = (float)c->stackLayer,
+				};
+			});
 			// 3-2
 			// |/|
 			// 0-1
-			size_t indices[] = { 0, 1, 2, 0, 2, 3 };
-			for (auto idx : indices) {
-				batch_.batch.vertices.push_back(quad[idx]);
+			for (size_t quadId = 0; quadId < quadCount; ++quadId) {
+				size_t indices[] = { 0, 1, 2, 0, 2, 3 };
+				for (auto idx : indices) {
+					batch_.batch.vertices.push_back(vertsOut[quadId * 4 + idx]);
+				}
 			}
-			totalVertexCount_ += std::size(indices);
+			totalVertexCount_ += quadCount * 6;
 		} break;
 		}
 	}
@@ -560,7 +581,7 @@ private:
 	std::optional<BatchKey> lastDispatchKey_;
 	TexturedBatch batch_;
 
-	std::array<float, 4> tint_{ 1.0f, 1.0f, 1.0f, 1.0f };
+	glm::vec4 tint_{ 1.0f, 1.0f, 1.0f, 1.0f };
 
 	size_t totalVertexCount_ = 0;
 	size_t batchIndex = 0;

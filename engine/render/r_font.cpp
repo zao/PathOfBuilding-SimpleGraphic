@@ -6,11 +6,15 @@
 
 #include "r_local.h"
 
-#include <fmt/format.h>
-#include <iostream>
-#include <fstream>
-#include <string>
 #include <cmath>
+#include <flat_map>
+#include <fstream>
+#include <iostream>
+#include <ranges>
+#include <string>
+
+#include <absl/container/inlined_vector.h>
+#include <fmt/format.h>
 
 // =======
 // Classes
@@ -367,26 +371,45 @@ void r_font_c::DrawTextLine(scp_t pos, int align, int height, col4_t col, std::u
 
 	// Snap the starting x position to the pixel grid so the leading glyph isn't blurred.
 	x = std::round(x);
+	
+	struct QuadSpan
+	{
+		r_tex_c* tex{};
+		std::vector<glm::vec2> xys;
+		std::vector<glm::vec2> uvs;
+	};
 
-	r_tex_c* curTex{};
+	absl::InlinedVector<QuadSpan, 4> quadSpans;
+	auto curQuadSpan = quadSpans.end();
 
-	auto drawCodepoint = [this, &curTex, &x, y](f_fontHeight_s* fh, int height, float scale, int yShift, char32_t cp) {
+	auto drawCodepoint = [this, &quadSpans, &curQuadSpan, &x, y](f_fontHeight_s* fh, int height, float scale, int yShift, char32_t cp) {
 		float cpY = y + yShift;
-		if (curTex != fh->tex) {
-			curTex = fh->tex;
-			renderer->curLayer->Bind(fh->tex);
-		}
 		auto& glyph = fh->Glyph((char)(unsigned char)cp);
 		x += glyph.spLeft * scale;
 		if (glyph.width) {
 			float w = glyph.width * scale;
 			if (x + w >= 0 && x < renderer->VirtualScreenWidth()) {
-				renderer->curLayer->Quad(
-					glyph.tcLeft, glyph.tcTop, x, cpY,
-					glyph.tcRight, glyph.tcTop, x + w, cpY,
-					glyph.tcRight, glyph.tcBottom, x + w, cpY + height,
-					glyph.tcLeft, glyph.tcBottom, x, cpY + height
-				);
+				if (curQuadSpan == quadSpans.end() || curQuadSpan->tex != fh->tex) {
+					if (auto spanI = std::ranges::find(quadSpans, fh->tex, &QuadSpan::tex); spanI != quadSpans.end()) {
+						curQuadSpan = spanI;
+					}
+					else {
+						quadSpans.emplace_back(fh->tex);
+						curQuadSpan = std::prev(quadSpans.end());
+					}
+				}
+				
+				auto& xys = curQuadSpan->xys;
+				xys.emplace_back(x, cpY);
+				xys.emplace_back(x + w, cpY);
+				xys.emplace_back(x + w, cpY + height);
+				xys.emplace_back(x, cpY + height);
+				
+				auto& uvs = curQuadSpan->uvs;
+				uvs.emplace_back(glyph.tcLeft, glyph.tcTop);
+				uvs.emplace_back(glyph.tcRight, glyph.tcTop);
+				uvs.emplace_back(glyph.tcRight, glyph.tcBottom);
+				uvs.emplace_back(glyph.tcLeft, glyph.tcBottom);
 			}
 			x += w;
 		}
@@ -428,6 +451,11 @@ void r_font_c::DrawTextLine(scp_t pos, int align, int height, col4_t col, std::u
 		// Draw glyph
 		drawCodepoint(fh, height, scale, 0, ch);
 		tail = tail.substr(1);
+	}
+
+	for (const auto& span : quadSpans) {
+		renderer->curLayer->Bind(span.tex);
+		renderer->curLayer->Quads(span.xys, span.uvs);
 	}
 }
 

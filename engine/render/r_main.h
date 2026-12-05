@@ -14,6 +14,7 @@
 #include <chrono>
 #include <deque>
 #include <imgui.h>
+#include <span>
 #include <vector>
 #include <xxh3.h>
 
@@ -57,6 +58,7 @@ public:
 	void	Bind(r_tex_c* tex);
 	void	Color(col4_t col);
 	void	Quad(float s0, float t0, float x0, float y0, float s1, float t1, float x1, float y1, float s2, float t2, float x2, float y2, float s3, float t3, float x3, float y3, int stackLayer = 0);
+	void	Quads(std::span<const glm::vec2> xys, std::span<const glm::vec2> uvs, int stackLayer = 0);
 	bool	Render();
 	void    Discard();
 
