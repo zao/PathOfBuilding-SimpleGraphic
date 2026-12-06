@@ -10,11 +10,21 @@
 #include <flat_map>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <mdspan>
 #include <ranges>
 #include <string>
+#include <tuple>
 
+#include <absl/container/btree_map.h>
 #include <absl/container/inlined_vector.h>
+#include <cmrc/cmrc.hpp>
 #include <fmt/format.h>
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
+
+CMRC_DECLARE(SimpleGraphic);
 
 // =======
 // Classes
@@ -29,21 +39,92 @@ struct f_glyph_s {
 	int		width = 0;
 	int		spLeft = 0;
 	int		spRight = 0;
+	int		spTop = 0;
+	uint32_t atlasId{};
+	uint32_t atlasSlot{};
+};
+
+struct f_atlasSlot_s {
+	glm::ivec2 offset;
+	glm::ivec2 size;
+};
+
+struct f_atlas_s {
+	/* Packing approach:
+	* Rects in the atlas are packed line-wise below the most descending entry on the line above.
+	*/
+
+	r_tex_c* tex{};
+	glm::ivec2 extent{};
+	glm::ivec2 frontierOffset{};
+	int tallestOnLine{};
+	std::vector<f_atlasSlot_s> slots;
+
+	std::optional<uint32_t> AllocateRect(glm::ivec2 size, int padding);
 };
 
 // Font height info
 struct f_fontHeight_s {
-	r_tex_c* tex;
-	int		height;
-	int		numGlyph;
-	f_glyph_s glyphs[128];
-	f_glyph_s defGlyph{0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0};
+	r_tex_c* tex{};
+	f_atlas_s atlas;
+	int		height{};
+	int		baseline{};
+	int		numGlyph{};
+	absl::btree_map<char32_t, f_glyph_s> glyphs;
+	f_glyph_s defGlyph{};
+	std::vector<char> ttfData;
+	stbtt_fontinfo ttfInfo{};
 
-	f_glyph_s const& Glyph(char ch) const {
-		if ((unsigned char)ch >= numGlyph) {
-			return defGlyph;
+	std::optional<f_glyph_s> Glyph(char32_t ch) const {
+		if (auto I = glyphs.find(ch); I != glyphs.end()) {
+			return I->second;
 		}
-		return glyphs[(unsigned char)ch];
+		return std::nullopt;
+	}
+
+	f_glyph_s GlyphOrDefault(char32_t ch) const {
+		return Glyph(ch).value_or(defGlyph);
+	}
+
+	bool CoversGlyph(char32_t ch) const {
+		return stbtt_FindGlyphIndex(&ttfInfo, ch);
+	}
+
+	std::optional<f_glyph_s> LoadGlyph(char32_t ch) {
+		if (auto I = glyphs.find(ch); I != glyphs.end()) {
+			return I->second;
+		}
+		if (!CoversGlyph(ch)) {
+			return std::nullopt;
+		}
+
+		int w{}, h{}, xoff{}, yoff{};
+		std::shared_ptr<unsigned char> bitmap{
+			stbtt_GetCodepointBitmap(&ttfInfo, 0, stbtt_ScaleForPixelHeight(&ttfInfo, 1.2 * height), (int)(unsigned)ch, &w, &h, &xoff, &yoff),
+			std::bind(stbtt_FreeBitmap, std::placeholders::_1, nullptr)
+		};
+		glm::ivec2 extent{w, h};
+		const auto newSlot = atlas.AllocateRect(extent, 1);
+		const auto atlasRect = atlas.slots[*newSlot];
+		const auto dataLength = glm::compMul(atlasRect.size) * 4;
+		auto bogusData = std::make_unique<std::byte[]>(dataLength);
+		auto* p = bogusData.get();
+		for (auto val : std::span(bitmap.get(), w* h)) {
+			p[0] = p[1] = p[2] = (std::byte)0xFFu;
+			p[3] = (std::byte)val;
+			p += 4;
+		}
+
+		// TODO(zao): store or use better font metrics
+		atlas.tex->AppendRect(atlasRect.offset, atlasRect.size, std::move(bogusData));
+		return glyphs.emplace(ch, f_glyph_s{
+			.width = extent.x,
+			.spLeft = xoff,
+			.spRight = 1,
+			.spTop = baseline + yoff,
+			.atlasId = 0,
+			.atlasSlot = newSlot.value(), // TODO(zao): handle exhaustion
+		}).first->second;
 	}
 };
 
@@ -69,6 +150,7 @@ r_font_c::r_font_c(r_renderer_c* renderer, const char* fontName)
 
 	maxHeight = 0;
 	f_fontHeight_s* fh = NULL;
+	std::unique_ptr<image_c> tempAtlasSource;
 
 	// Parse info file
 	std::string sub;
@@ -80,7 +162,23 @@ r_font_c::r_font_c(r_renderer_c* renderer, const char* fontName)
 			fontHeights[numFontHeight++] = fh;
 			std::string tgaName = fmt::format("{}.{}.tga", fileNameBase, h);
 			fh->tex = new r_tex_c(renderer->texMan, tgaName.c_str(), TF_NOMIPMAP);
+			std::filesystem::path tgaPath = std::filesystem::u8path(tgaName);
+			tempAtlasSource.reset(image_c::LoaderForFile(renderer->sys->con, tgaPath));
+			tempAtlasSource->Load(tgaPath);
+
+			glm::ivec2 srcExtent{fh->tex->fileWidth.load(), fh->tex->fileHeight.load()};
+
+			// TODO(zao): specify font stack for each logical font ID elsewhere
+			std::string ttfPath = fileNameBase.contains("Bold") ? "assets/fonts/Noto/NotoSans-Bold.ttf" : "assets/fonts/Noto/NotoSans-Regular.ttf";
+			fh->ttfData.assign_range(cmrc::SimpleGraphic::get_filesystem().open(std::move(ttfPath)));
+			stbtt_InitFont(&fh->ttfInfo, (const uint8_t*)fh->ttfData.data(), stbtt_GetFontOffsetForIndex((const uint8_t*)fh->ttfData.data(), 0));
+
+			fh->atlas = f_atlas_s{
+				.tex = new r_tex_c(renderer->texMan, r_tex_c::AugmentableSource{srcExtent}, TF_NOMIPMAP),
+				.extent = {fh->tex->fileWidth.load(), fh->tex->fileHeight.load()},
+			};
 			fh->height = h;
+			fh->baseline = 4 * h / 5; // TODO(zao): compute this better or measure and store it in the raster files
 			if (h > maxHeight) {
 				maxHeight = h;
 			}
@@ -97,6 +195,24 @@ r_font_c::r_font_c(r_renderer_c* renderer, const char* fontName)
 			glyph->width = w;
 			glyph->spLeft = sl;
 			glyph->spRight = sr;
+			glyph->spTop = 0;
+
+			auto slot = fh->atlas.AllocateRect({w, h}, 1);
+			glyph->atlasId = 0;
+			glyph->atlasSlot = *slot;
+
+			auto atlasRect = fh->atlas.slots[*slot];
+			const size_t dataLength = glm::compMul(atlasRect.size) * 4;
+			std::unique_ptr<std::byte[]> glyphData = std::make_unique<std::byte[]>(dataLength);
+			const auto srcStride = fh->tex->fileWidth * 4;
+			const auto srcData = std::mdspan((const std::byte*)tempAtlasSource->tex.data(), fh->tex->fileHeight.load(), fh->tex->fileWidth.load(), 4u);
+			const auto dstData = std::mdspan(glyphData.get(), (unsigned)atlasRect.size.y, (unsigned)atlasRect.size.x, 4u);
+
+			for (unsigned row = 0; row < fh->height; ++row) {
+				std::copy_n(&srcData[y + row, x, 0], w * 4, &dstData[row, 0, 0]);
+			}
+
+			fh->atlas.tex->AppendRect(atlasRect.offset, atlasRect.size, std::move(glyphData));
 		}
 	}
 
@@ -150,7 +266,7 @@ int r_font_c::StringWidthInternal(f_fontHeight_s* fh, std::u32string_view str, i
 	auto tofuFont = FindSmallerFontHeight(height, heightIdx, tofuSizeReduction);
 
 	auto measureCodepoint = [](f_fontHeight_s* glyphFh, char32_t cp) {
-		auto& glyph = glyphFh->Glyph((char)(unsigned char)cp);
+		auto glyph = glyphFh->Glyph(cp).or_else(std::bind(&f_fontHeight_s::LoadGlyph, glyphFh, cp)).value_or(glyphFh->defGlyph);
 		return glyph.width + glyph.spLeft + glyph.spRight;
 	};
 
@@ -161,7 +277,7 @@ int r_font_c::StringWidthInternal(f_fontHeight_s* fh, std::u32string_view str, i
 		if (escLen) {
 			idx += escLen;
 		}
-		else if (ch >= (unsigned)fh->numGlyph) {
+		else if (!fh->CoversGlyph(ch)) {
 			auto tofu = BuildTofuString(ch);
 			for (auto cp : tofu) {
 				width += measureCodepoint(tofuFont.fh, cp);
@@ -170,7 +286,7 @@ int r_font_c::StringWidthInternal(f_fontHeight_s* fh, std::u32string_view str, i
 			++idx;
 		}
 		else if (ch == U'\t') {
-			auto& glyph = fh->Glyph(' ');
+			const auto& glyph = fh->GlyphOrDefault(U' ');
 			int spWidth = glyph.width + glyph.spLeft + glyph.spRight;
 			width += spWidth * 4 * scale;
 			width = std::ceil(width);
@@ -212,7 +328,7 @@ size_t r_font_c::StringCursorInternal(f_fontHeight_s* fh, std::u32string_view st
 	auto tofuFont = FindSmallerFontHeight(height, heightIdx, tofuSizeReduction);
 
 	auto measureCodepoint = [](f_fontHeight_s* glyphFh, char32_t cp) {
-		auto& glyph = glyphFh->Glyph((char)(unsigned char)cp);
+		auto glyph = glyphFh->Glyph(cp).or_else(std::bind(&f_fontHeight_s::LoadGlyph, glyphFh, cp)).value_or(glyphFh->defGlyph);
 		return glyph.width + glyph.spLeft + glyph.spRight;
 	};
 
@@ -225,7 +341,7 @@ size_t r_font_c::StringCursorInternal(f_fontHeight_s* fh, std::u32string_view st
 		if (escLen) {
 			I += escLen;
 		}
-		else if (*I >= (unsigned)fh->numGlyph) {
+		else if (!fh->CoversGlyph(*I)) {
 			auto tofu = BuildTofuString(*I);
 			for (auto cp : tofu) {
 				x += measureCodepoint(tofuFont.fh, cp);
@@ -237,7 +353,7 @@ size_t r_font_c::StringCursorInternal(f_fontHeight_s* fh, std::u32string_view st
 			++I;
 		}
 		else if (*I == U'\t') {
-			auto& glyph = fh->Glyph(' ');
+			const auto& glyph = fh->GlyphOrDefault(U' ');
 			float fullWidth = (glyph.width + glyph.spLeft + glyph.spRight) * 4.0f * scale;
 			float halfWidth = std::ceil(fullWidth / 2.0f);
 			x += halfWidth;
@@ -375,6 +491,12 @@ void r_font_c::DrawTextLine(scp_t pos, int align, int height, col4_t col, std::u
 	struct QuadSpan
 	{
 		r_tex_c* tex{};
+		glm::vec4 color{};
+
+		using Key = std::pair<r_tex_c*, std::array<float, 4>>;
+
+		Key SortKey() const noexcept { return {tex,{color.r, color.g, color.b, color.a}}; }
+
 		std::vector<glm::vec2> xys;
 		std::vector<glm::vec2> uvs;
 	};
@@ -382,38 +504,52 @@ void r_font_c::DrawTextLine(scp_t pos, int align, int height, col4_t col, std::u
 	absl::InlinedVector<QuadSpan, 4> quadSpans;
 	auto curQuadSpan = quadSpans.end();
 
-	auto drawCodepoint = [this, &quadSpans, &curQuadSpan, &x, y](f_fontHeight_s* fh, int height, float scale, int yShift, char32_t cp) {
-		float cpY = y + yShift;
-		auto& glyph = fh->Glyph((char)(unsigned char)cp);
-		x += glyph.spLeft * scale;
-		if (glyph.width) {
-			float w = glyph.width * scale;
+	auto drawCodepoint = [this, &quadSpans, &curQuadSpan, &col, &x, y](f_fontHeight_s* fh, int height, float scale, int yShift, char32_t cp) {
+		auto glyph = fh->Glyph(cp).or_else(std::bind(&f_fontHeight_s::LoadGlyph, fh, cp));
+		if (!glyph) {
+			return;
+		}
+		const float cpY = y + yShift + glyph->spTop;
+		x += glyph->spLeft * scale;
+		if (glyph->width) {
+			float w = glyph->width * scale;
 			if (x + w >= 0 && x < renderer->VirtualScreenWidth()) {
-				if (curQuadSpan == quadSpans.end() || curQuadSpan->tex != fh->tex) {
-					if (auto spanI = std::ranges::find(quadSpans, fh->tex, &QuadSpan::tex); spanI != quadSpans.end()) {
+				QuadSpan::Key key{fh->atlas.tex,{col[0], col[1], col[2], col[3]}};
+				if (curQuadSpan == quadSpans.end() || curQuadSpan->SortKey() != key) {
+					if (auto spanI = std::ranges::find(quadSpans, key, &QuadSpan::SortKey); spanI != quadSpans.end()) {
 						curQuadSpan = spanI;
 					}
 					else {
-						quadSpans.emplace_back(fh->tex);
+						quadSpans.emplace_back(key.first, glm::make_vec4(col));
 						curQuadSpan = std::prev(quadSpans.end());
 					}
 				}
-				
+
+				const auto atlasExtent = fh->atlas.extent;
+				const auto& atlasEntry = fh->atlas.slots[glyph->atlasSlot];
+				const auto tcOffset = atlasEntry.offset;
+				const auto tcSize = atlasEntry.size;
+
 				auto& xys = curQuadSpan->xys;
 				xys.emplace_back(x, cpY);
 				xys.emplace_back(x + w, cpY);
-				xys.emplace_back(x + w, cpY + height);
-				xys.emplace_back(x, cpY + height);
+				xys.emplace_back(x + w, cpY + tcSize.y);
+				xys.emplace_back(x, cpY + tcSize.y);
+
+				const auto tcLeft = (float)tcOffset.x / atlasExtent.x;
+				const auto tcRight = (float)(tcOffset.x + tcSize.x) / atlasExtent.x;
+				const auto tcTop = (float)tcOffset.y / atlasExtent.y;
+				const auto tcBottom = (float)(tcOffset.y + tcSize.y) / atlasExtent.y;
 				
 				auto& uvs = curQuadSpan->uvs;
-				uvs.emplace_back(glyph.tcLeft, glyph.tcTop);
-				uvs.emplace_back(glyph.tcRight, glyph.tcTop);
-				uvs.emplace_back(glyph.tcRight, glyph.tcBottom);
-				uvs.emplace_back(glyph.tcLeft, glyph.tcBottom);
+				uvs.emplace_back(tcLeft, tcTop);
+				uvs.emplace_back(tcRight, tcTop);
+				uvs.emplace_back(tcRight, tcBottom);
+				uvs.emplace_back(tcLeft, tcBottom);
 			}
 			x += w;
 		}
-		x += glyph.spRight * scale;
+		x += glyph->spRight * scale;
 		x = std::ceil(x);
 	};
 
@@ -421,7 +557,7 @@ void r_font_c::DrawTextLine(scp_t pos, int align, int height, col4_t col, std::u
 	for (auto tail = str; !tail.empty();) {
 		// Draw unprintable characters as tofu placeholders
 		auto ch = tail[0];
-		if (ch >= (unsigned)fh->numGlyph) {
+		if (!fh->CoversGlyph(ch)) {
 			auto tofu = BuildTofuString(ch);
 			for (auto ch : tofu) {
 				drawCodepoint(tofuFont.fh, tofuFont.fh->height, 1.0f, tofuFont.yPad, ch);
@@ -435,13 +571,12 @@ void r_font_c::DrawTextLine(scp_t pos, int align, int height, col4_t col, std::u
 		if (escLen) {
 			tail = ReadColorEscape(tail, col);
 			col[3] = 1.0f;
-			renderer->curLayer->Color(col);
 			continue;
 		}
 
 		// Handle tabs
 		if (ch == U'\t') {
-			auto& glyph = fh->Glyph(' ');
+			const auto& glyph = fh->GlyphOrDefault(U' ');
 			int spWidth = glyph.width + glyph.spLeft + glyph.spRight;
 			x+= (spWidth << 2) * scale;
 			tail = tail.substr(1);
@@ -453,9 +588,18 @@ void r_font_c::DrawTextLine(scp_t pos, int align, int height, col4_t col, std::u
 		tail = tail.substr(1);
 	}
 
-	for (const auto& span : quadSpans) {
+	std::ranges::stable_sort(quadSpans, std::less<>{}, &QuadSpan::SortKey);
+	std::optional<glm::vec4> lastColor;
+	for (auto& span : quadSpans) {
 		renderer->curLayer->Bind(span.tex);
+		if (lastColor != span.color) {
+			renderer->curLayer->Color(glm::value_ptr(span.color));
+			lastColor = span.color;
+		}
 		renderer->curLayer->Quads(span.xys, span.uvs);
+	}
+	if (lastColor != glm::make_vec4(col)) {
+		renderer->curLayer->Color(col);
 	}
 }
 
@@ -499,4 +643,37 @@ void r_font_c::VDraw(scp_t pos, int align, int height, col4_t col, const char* f
 	str[65535] = 0;
 	auto idxStr = IndexUTF8ToUTF32(str);
 	Draw(pos, align, height, col, idxStr.text);
+}
+
+std::optional<uint32_t> f_atlas_s::AllocateRect(glm::ivec2 size, int padding)
+{
+	const glm::ivec2 paddedSize = size + glm::ivec2(2 * padding);
+	if (glm::any(glm::greaterThan(paddedSize, extent))) {
+		// Too large for the atlas.
+		return std::nullopt;
+	}
+
+	if (frontierOffset.x + paddedSize.x > extent.x) {
+		// Doesn't fit on current line, advance to next line.
+		frontierOffset = {0, frontierOffset.y + tallestOnLine};
+		tallestOnLine = 0;
+	}
+
+	if (frontierOffset.y + paddedSize.y > extent.y) {
+		// Doesn't fit on final line.
+		return std::nullopt;
+	}
+
+	slots.emplace_back(f_atlasSlot_s{
+		.offset = frontierOffset + padding,
+		.size = size,
+	});
+
+	// Advance bookkeeping.
+	frontierOffset.x += paddedSize.x;
+	if (tallestOnLine < paddedSize.y) {
+		tallestOnLine = paddedSize.y;
+	}
+
+	return (uint32_t)(slots.size() - 1);
 }

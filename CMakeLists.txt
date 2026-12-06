@@ -41,6 +41,7 @@ set(SIMPLEGRAPHIC_SOURCES
     "dep/stb/stb_image.h"
     "dep/stb/stb_image_resize.h"
     "dep/stb/stb_image_write.h"
+    "dep/stb/stb_truetype.h"
     "engine/common.h"
     "engine/common/base64.c"
     "engine/common/base64.h"
@@ -99,6 +100,9 @@ add_library(SimpleGraphic SHARED
 cmrc_add_resource_library(SimpleGraphic-Assets ALIAS SimpleGraphic::Assets NAMESPACE SimpleGraphic)
 
 cmrc_add_resources(SimpleGraphic-Assets
+    "assets/fonts/Noto/NotoSans-Bold.ttf"
+    "assets/fonts/Noto/NotoSans-Regular.ttf"
+    "assets/fonts/Noto/OFL.txt"
     "assets/gles/display_render_target.frag"
     "assets/gles/display_render_target.vert"
     "assets/gles/tinted_texture.frag"

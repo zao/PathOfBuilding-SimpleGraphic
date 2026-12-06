@@ -4,9 +4,15 @@
 // Module: Render Texture
 //
 
-#include <mutex>
-#include <vector>
 #include <atomic>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <mdspan>
+#include <mutex>
+#include <unordered_set>
+#include <vector>
+
 #include "r_local.h"
 
 #include "cmp_core.h"
@@ -75,7 +81,7 @@ private:
 	std::vector<r_tex_c *> textureQueue;
 	std::mutex mutex;
 
-	std::vector<r_tex_c *> uploadQueue;
+	std::unordered_set<r_tex_c *> uploadQueue;
 	std::mutex uploadMutex;
 
 	void	ThreadProc() override;
@@ -184,14 +190,15 @@ bool t_manager_c::AsyncRemove(r_tex_c* tex)
 void t_manager_c::EnqueueTextureUpload(r_tex_c* tex)
 {
 	std::scoped_lock lk(uploadMutex);
-	uploadQueue.push_back(tex);
+	uploadQueue.emplace(tex);
 }
 
 void t_manager_c::RemovePendingTextureUpload(r_tex_c* tex)
 {
 	std::scoped_lock lk(uploadMutex);
-	if (auto I = std::find(uploadQueue.begin(), uploadQueue.end(), tex); I != uploadQueue.end())
+	if (auto I = std::find(uploadQueue.begin(), uploadQueue.end(), tex); I != uploadQueue.end()) {
 		uploadQueue.erase(I);
+	}
 }
 
 void t_manager_c::ThreadProc()
@@ -297,7 +304,7 @@ static void T_ResampleImage(byte* in, dword in_w, dword in_h, int in_comp, byte*
 
 r_tex_c::r_tex_c(r_ITexManager* manager, std::string_view fileName, int flags)
 {
-	Init(manager, fileName, flags);
+	Init(manager, StaticSource{.fileName = std::filesystem::u8path(fileName)}, flags);
 
 	StartLoad();
 	if (status == INIT) {
@@ -308,11 +315,16 @@ r_tex_c::r_tex_c(r_ITexManager* manager, std::string_view fileName, int flags)
 
 r_tex_c::r_tex_c(r_ITexManager* manager, std::unique_ptr<image_c> newImg, int flags)
 {
-	Init(manager, {}, flags);
+	Init(manager, RefreshableSource{.img = std::move(newImg)}, flags);
 
 	// Direct upload.
-	img = BuildMipSet(std::move(newImg));
+	img = BuildMipSet(std::move(img));
 	PerformUpload(this);
+}
+
+r_tex_c::r_tex_c(r_ITexManager* manager, AugmentableSource source, int flags)
+{
+	Init(manager, source, flags);
 }
 
 r_tex_c::~r_tex_c()
@@ -323,7 +335,7 @@ r_tex_c::~r_tex_c()
 	glDeleteTextures(1, &texId);
 }
 
-void r_tex_c::Init(r_ITexManager* i_manager, std::string_view i_fileName, int i_flags)
+void r_tex_c::Init(r_ITexManager* i_manager, RuntimeSource&& source, int i_flags)
 {
 	manager = (t_manager_c*)i_manager;
 	renderer = manager->renderer;
@@ -332,9 +344,33 @@ void r_tex_c::Init(r_ITexManager* i_manager, std::string_view i_fileName, int i_
 	loadPri = 0;
 	texId = 0;
 	flags = i_flags;
-	fileName = i_fileName;
-	fileWidth = 0;
-	fileHeight = 0;
+	cpuSerial = 1;
+	if (auto* src = std::get_if<StaticSource>(&source)) {
+		kind = TextureKind::Static;
+		fileName = (const char*)src->fileName.u8string().c_str();
+		fileWidth = 0;
+		fileHeight = 0;
+	}
+	else if (auto* src = std::get_if<RefreshableSource>(&source)) {
+		kind = TextureKind::Refreshable;
+		img = std::move(src->img);
+		flags |= TF_ASYNC;
+		fileWidth = img->tex.extent().x;
+		fileHeight = img->tex.extent().y;
+		status = PENDING_UPLOAD;
+		manager->EnqueueTextureUpload(this);
+	}
+	else if (auto* src = std::get_if<AugmentableSource>(&source)) {
+		kind = TextureKind::Augmentable;
+		img = std::make_unique<image_c>(renderer->sys->con);
+		flags |= TF_ASYNC;
+		std::vector<byte> buf(glm::compMul(src->extent) * 4);
+		img->CopyRaw(IMGTYPE_RGBA, src->extent.x, src->extent.y, buf.data());
+		fileWidth = src->extent.x;
+		fileHeight = src->extent.y;
+		status = PENDING_UPLOAD;
+		manager->EnqueueTextureUpload(this);
+	}
 }
 
 void r_tex_c::Bind()
@@ -607,11 +643,30 @@ void r_tex_c::LoadFile()
 	status = DONE;
 }
 
+void r_tex_c::AppendRect(glm::ivec2 offset, glm::ivec2 size, std::unique_ptr<std::byte[]> data)
+{
+	if (kind == TextureKind::Augmentable && img) {
+		const auto srcStride = size.x * 4;
+		const auto srcData = std::mdspan(data.get(), size.y, size.x, 4u);
+		const auto dstData = std::mdspan((std::byte*)img->tex.data(), img->tex.extent().y, img->tex.extent().x, 4u);
+
+		for (unsigned row = 0; row < size.y; ++row) {
+			std::copy_n(&srcData[row, 0, 0], size.x * 4, &dstData[row + offset.y, offset.x, 0]);
+		}
+		++cpuSerial;
+		manager->EnqueueTextureUpload(this);
+	}
+}
+
 void r_tex_c::PerformUpload(r_tex_c* tex)
 {
-	tex->Upload(*tex->img, tex->flags);
-	tex->img = {};
-	tex->status = DONE;
+	if (tex->gpuSerial < tex->cpuSerial) {
+		tex->Upload(*tex->img, tex->flags);
+		if (tex->kind == TextureKind::Static || tex->kind == TextureKind::Refreshable) {
+			tex->img = {};
+		}
+		tex->status = DONE;
+	}
 }
 
 static std::atomic<size_t> inputBytes = 0;
@@ -625,61 +680,65 @@ void r_tex_c::Upload(image_c& img, int flags)
 	target = gl.translate(tex.target());
 	const auto format = gl.translate(tex.format(), tex.swizzles());
 
-	// Find and bind texture name
-	glGenTextures(1, &texId);
-	glBindTexture(target, texId);
-
-	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-
-	glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, 0);
-	glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, (GLint)tex.levels());
-	glTexParameteri(target, GL_TEXTURE_SWIZZLE_R, format.Swizzles.r);
-	glTexParameteri(target, GL_TEXTURE_SWIZZLE_G, format.Swizzles.g);
-	glTexParameteri(target, GL_TEXTURE_SWIZZLE_B, format.Swizzles.b);
-	glTexParameteri(target, GL_TEXTURE_SWIZZLE_A, format.Swizzles.a);
-
-	const int miplevels = (int)tex.levels();
-
-	// Set filters
-	if (miplevels == 1) {
-		glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	}
-	else {
-		glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-	}
-	if (flags & TF_NEAREST) {
-		glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	}
-	else {
-		glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	}
-
-	constexpr float anisotropyCap = 16.0f;
-	static const float maxAnisotropy = [] {
-		float ret{};
-		glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &ret);
-		return ret;
-		}();
-	glTexParameterf(target, GL_TEXTURE_MAX_ANISOTROPY, (std::min)(maxAnisotropy, anisotropyCap));
-
-	// Set repeating
-	if (flags & TF_CLAMP) {
-		glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	}
-	else {
-		glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_REPEAT);
-		glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_REPEAT);
-	}
-
 	const int layers = (int)tex.layers();
 	const auto extent = tex.extent();
 	const bool isTextureArray = target == GL_TEXTURE_2D_ARRAY;
+	const int miplevels = (int)tex.levels();
 
-	if (isTextureArray)
-		glTexStorage3D(target, miplevels, format.Internal, extent.x, extent.y, layers);
-	else
-		glTexStorage2D(target, miplevels, format.Internal, extent.x, extent.y);
+	if (!texId) {
+		// Find and bind texture name
+		glGenTextures(1, &texId);
+		glBindTexture(target, texId);
+
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+		glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, 0);
+		glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, (GLint)tex.levels());
+		glTexParameteri(target, GL_TEXTURE_SWIZZLE_R, format.Swizzles.r);
+		glTexParameteri(target, GL_TEXTURE_SWIZZLE_G, format.Swizzles.g);
+		glTexParameteri(target, GL_TEXTURE_SWIZZLE_B, format.Swizzles.b);
+		glTexParameteri(target, GL_TEXTURE_SWIZZLE_A, format.Swizzles.a);
+
+		// Set filters
+		if (miplevels == 1) {
+			glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		}
+		else {
+			glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+		}
+		if (flags & TF_NEAREST) {
+			glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		}
+		else {
+			glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		}
+
+		constexpr float anisotropyCap = 16.0f;
+		static const float maxAnisotropy = [] {
+			float ret{};
+			glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &ret);
+			return ret;
+			}();
+		glTexParameterf(target, GL_TEXTURE_MAX_ANISOTROPY, (std::min)(maxAnisotropy, anisotropyCap));
+
+		// Set repeating
+		if (flags & TF_CLAMP) {
+			glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		}
+		else {
+			glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_REPEAT);
+			glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_REPEAT);
+		}
+
+		if (isTextureArray)
+			glTexStorage3D(target, miplevels, format.Internal, extent.x, extent.y, layers);
+		else
+			glTexStorage2D(target, miplevels, format.Internal, extent.x, extent.y);
+	}
+	else {
+		glBindTexture(target, texId);
+	}
 
 	for (int layer = 0; layer < layers; ++layer) {
 		for (int miplevel = 0; miplevel < miplevels; ++miplevel) {
@@ -704,4 +763,5 @@ void r_tex_c::Upload(image_c& img, int flags)
 					glTexSubImage2D(target, miplevel, 0, 0, extent.x, extent.y, format.External, format.Type, data);
 		}
 	}
+	gpuSerial = cpuSerial;
 }
