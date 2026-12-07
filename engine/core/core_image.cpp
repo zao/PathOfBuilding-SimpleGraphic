@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <ranges>
 #include <thread>
 #include <vector>
 
@@ -49,29 +50,33 @@ bool image_c::CopyRaw(int type, dword inWidth, dword inHeight, const byte* inDat
 		return false;
 
 	const int comp = type & 0xF;
-	size_t dataSize = extent.x * extent.y * comp;
+	const size_t dataSize = extent.x * extent.y * comp;
+	format = gli::format::FORMAT_RGBA8_UNORM_PACK8;
+	tex = gli::texture2d_array(format, extent, 1, 1);
 
+	const auto inSpan = std::span(inDat, dataSize);
+	const auto outSpan = std::span((byte*)tex.data(0, 0, 0), tex.size(0));
 	switch (comp) {
-	case 0:
-		tex = {};
-		return false;
 	case 1:
-		format = gli::format::FORMAT_L8_UNORM_PACK8;
+		for (const auto& [p, q] : std::views::zip(inSpan, outSpan | std::views::chunk(4))) {
+			q[0] = q[1] = q[2] = p;
+			q[3] = 255u;
+		}
 		break;
 	case 3:
-		format = gli::format::FORMAT_RGB8_UNORM_PACK8;
+		for (const auto& [p, q] : std::views::zip(inSpan | std::views::chunk(3), outSpan | std::views::chunk(4))) {
+			q[0] = p[0];
+			q[1] = p[1];
+			q[2] = p[2];
+			q[3] = 255u;
+		}
 		break;
 	case 4:
-		format = gli::format::FORMAT_RGBA8_UNORM_PACK8;
+		memcpy(outSpan.data(), inDat, dataSize);
 		break;
 	default:
 		return false;
 	}
-	tex = gli::texture2d_array(format, extent, 1, 1);
-	if (tex.size(0) == dataSize)
-		memcpy(tex.data(0, 0, 0), inDat, dataSize);
-	else
-		assert(tex.size(0) == dataSize);
 	return true;
 }
 

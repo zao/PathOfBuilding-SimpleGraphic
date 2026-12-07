@@ -146,7 +146,7 @@ void t_manager_c::ProcessPendingTextureUploads()
 {
 	std::unique_lock lk(uploadMutex);
 	for (auto tex : uploadQueue) {
-		r_tex_c::PerformUpload(tex);
+		tex->PerformUpload();
 	}
 	uploadQueue.clear();
 }
@@ -316,15 +316,11 @@ r_tex_c::r_tex_c(r_ITexManager* manager, std::string_view fileName, int flags)
 r_tex_c::r_tex_c(r_ITexManager* manager, std::unique_ptr<image_c> newImg, int flags)
 {
 	Init(manager, RefreshableSource{.img = std::move(newImg)}, flags);
-
-	// Direct upload.
-	img = BuildMipSet(std::move(img));
-	PerformUpload(this);
 }
 
 r_tex_c::r_tex_c(r_ITexManager* manager, AugmentableSource source, int flags)
 {
-	Init(manager, source, flags);
+	Init(manager, std::move(source), flags);
 }
 
 r_tex_c::~r_tex_c()
@@ -335,7 +331,7 @@ r_tex_c::~r_tex_c()
 	glDeleteTextures(1, &texId);
 }
 
-void r_tex_c::Init(r_ITexManager* i_manager, RuntimeSource&& source, int i_flags)
+void r_tex_c::Init(r_ITexManager* i_manager, RuntimeSource&& newSource, int i_flags)
 {
 	manager = (t_manager_c*)i_manager;
 	renderer = manager->renderer;
@@ -345,6 +341,8 @@ void r_tex_c::Init(r_ITexManager* i_manager, RuntimeSource&& source, int i_flags
 	texId = 0;
 	flags = i_flags;
 	cpuSerial = 1;
+	source = std::move(newSource);
+
 	if (auto* src = std::get_if<StaticSource>(&source)) {
 		kind = TextureKind::Static;
 		fileName = (const char*)src->fileName.u8string().c_str();
@@ -353,19 +351,17 @@ void r_tex_c::Init(r_ITexManager* i_manager, RuntimeSource&& source, int i_flags
 	}
 	else if (auto* src = std::get_if<RefreshableSource>(&source)) {
 		kind = TextureKind::Refreshable;
-		img = std::move(src->img);
+		src->img = BuildMipSet(std::move(src->img));
 		flags |= TF_ASYNC;
-		fileWidth = img->tex.extent().x;
-		fileHeight = img->tex.extent().y;
+		fileWidth = src->img->tex.extent().x;
+		fileHeight = src->img->tex.extent().y;
 		status = PENDING_UPLOAD;
 		manager->EnqueueTextureUpload(this);
 	}
 	else if (auto* src = std::get_if<AugmentableSource>(&source)) {
 		kind = TextureKind::Augmentable;
-		img = std::make_unique<image_c>(renderer->sys->con);
 		flags |= TF_ASYNC;
 		std::vector<byte> buf(glm::compMul(src->extent) * 4);
-		img->CopyRaw(IMGTYPE_RGBA, src->extent.x, src->extent.y, buf.data());
 		fileWidth = src->extent.x;
 		fileHeight = src->extent.y;
 		status = PENDING_UPLOAD;
@@ -588,34 +584,38 @@ static gli::texture2d_array TranscodeTexture(gli::texture2d_array src, gli::form
 
 void r_tex_c::LoadFile()
 {
+	auto* src = std::get_if<StaticSource>(&source);
 	if (_stricmp(fileName.c_str(), "@white") == 0) {
 		// Upload an 8x8 white image
-		auto raw = std::make_unique<image_c>();
-		raw->CopyRaw(IMGTYPE_GRAY, 8, 8, t_whiteImage);
-		Upload(*raw, TF_NOMIPMAP);
+		src->img = std::make_unique<image_c>();
+		src->img->CopyRaw(IMGTYPE_GRAY, 8, 8, t_whiteImage);
+		fileWidth = 8;
+		fileHeight = 8;
+		Upload(TF_NOMIPMAP);
 		status = DONE;
 		return;
 	}
 	else if (_stricmp(fileName.c_str(), "@black") == 0) {
 		// Upload an 8x8 black image
-		auto raw = std::make_unique<image_c>();
-		raw->CopyRaw(IMGTYPE_RGBA, 8, 8, t_blackImage);
-		Upload(*raw, TF_NOMIPMAP);
+		src->img = std::make_unique<image_c>();
+		src->img->CopyRaw(IMGTYPE_RGBA, 8, 8, t_blackImage);
+		fileWidth = 8;
+		fileHeight = 8;
+		Upload(TF_NOMIPMAP);
 		status = DONE;
 		return;
 	}
 
 	// Try to load image file using appropriate loader
-	auto path = std::filesystem::u8path(fileName);
-	img = std::unique_ptr<image_c>(image_c::LoaderForFile(renderer->sys->con, path));
+	auto img = std::unique_ptr<image_c>(image_c::LoaderForFile(renderer->sys->con, src->fileName));
 	if (img) {
 		auto sizeCallback = [this](int width, int height) {
 			this->fileWidth = width;
 			this->fileHeight = height;
 			this->status = SIZE_KNOWN;
 		};
-		error = img->Load(path, sizeCallback);
-		if ( !error ) {
+		error = img->Load(src->fileName, sizeCallback);
+		if (!error) {
 			const bool useTextureFormatFallback = !renderer->texBC7;
 			if (useTextureFormatFallback) {
 				if (img->tex.format() == gli::FORMAT_RGBA_BP_UNORM_BLOCK16)
@@ -624,66 +624,78 @@ void r_tex_c::LoadFile()
 			stackLayers = img->tex.layers();
 			const bool is_async = !!(flags & TF_ASYNC);
 			img = BuildMipSet(std::move(img));
-
+			src->img = std::move(img);
 			status = PENDING_UPLOAD;
 			if (is_async) {
 				// Post a main thread task to create and fill GPU textures.
 				manager->EnqueueTextureUpload(this);
 			}
 			else {
-				PerformUpload(this);
+				PerformUpload();
 			}
 			return;
 		}
 	}
 
-	auto raw = std::make_unique<image_c>();
-	raw->CopyRaw(IMGTYPE_GRAY, 8, 8, t_defaultTexture);
-	Upload(*raw, TF_NOMIPMAP);
+	src->img = std::make_unique<image_c>();
+	src->img->CopyRaw(IMGTYPE_GRAY, 8, 8, t_defaultTexture);
+	Upload(TF_NOMIPMAP);
+	fileWidth = 8;
+	fileHeight = 8;
 	status = DONE;
 }
 
 void r_tex_c::AppendRect(glm::ivec2 offset, glm::ivec2 size, std::unique_ptr<std::byte[]> data)
 {
-	if (kind == TextureKind::Augmentable && img) {
-		const auto srcStride = size.x * 4;
-		const auto srcData = std::mdspan(data.get(), size.y, size.x, 4u);
-		const auto dstData = std::mdspan((std::byte*)img->tex.data(), img->tex.extent().y, img->tex.extent().x, 4u);
-
-		for (unsigned row = 0; row < size.y; ++row) {
-			std::copy_n(&srcData[row, 0, 0], size.x * 4, &dstData[row + offset.y, offset.x, 0]);
-		}
+	if (auto* src = std::get_if<AugmentableSource>(&source)) {
+		src->uploadRegions.emplace_back(offset, size, std::move(data));
 		++cpuSerial;
 		manager->EnqueueTextureUpload(this);
 	}
 }
 
-void r_tex_c::PerformUpload(r_tex_c* tex)
+void r_tex_c::PerformUpload()
 {
-	if (tex->gpuSerial < tex->cpuSerial) {
-		tex->Upload(*tex->img, tex->flags);
-		if (tex->kind == TextureKind::Static || tex->kind == TextureKind::Refreshable) {
-			tex->img = {};
-		}
-		tex->status = DONE;
+	if (gpuSerial < cpuSerial) {
+		Upload(flags);
+		status = DONE;
 	}
 }
 
 static std::atomic<size_t> inputBytes = 0;
 static std::atomic<size_t> uploadedBytes = 0;
 
-void r_tex_c::Upload(image_c& img, int flags)
+void r_tex_c::Upload(int flags)
 {
 	static gli::gl gl(gli::gl::PROFILE_ES30);
 
-	const auto& tex = img.tex;
-	target = gl.translate(tex.target());
-	const auto format = gl.translate(tex.format(), tex.swizzles());
+	std::unique_ptr<image_c> img;
+	if (auto* src = std::get_if<StaticSource>(&source)) {
+		img = std::move(src->img);
+	}
+	else if (auto* src = std::get_if<RefreshableSource>(&source)) {
+		img = std::move(src->img);
+	}
+	else if (auto* src = std::get_if<AugmentableSource>(&source)) {
+		target = GL_TEXTURE_2D_ARRAY;
+		format = gli::format::FORMAT_RGBA8_UNORM_PACK8;
+		extent = src->extent;
+		swizzles = gli::swizzles(gli::SWIZZLE_RED, gli::SWIZZLE_GREEN, gli::SWIZZLE_BLUE, gli::SWIZZLE_ALPHA);
+		mipLevels = 1;
+	}
 
-	const int layers = (int)tex.layers();
-	const auto extent = tex.extent();
+	if (img) {
+		const auto& tex = img->tex;
+		target = gl.translate(tex.target());
+		format = tex.format();
+		extent = tex.extent();
+		swizzles = tex.swizzles();
+		mipLevels = tex.levels();
+	}
+	const auto format = gl.translate(this->format, this->swizzles);
+
+	const int layers = stackLayers;
 	const bool isTextureArray = target == GL_TEXTURE_2D_ARRAY;
-	const int miplevels = (int)tex.levels();
 
 	if (!texId) {
 		// Find and bind texture name
@@ -693,14 +705,14 @@ void r_tex_c::Upload(image_c& img, int flags)
 		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
 		glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, 0);
-		glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, (GLint)tex.levels());
+		glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, (GLint)mipLevels);
 		glTexParameteri(target, GL_TEXTURE_SWIZZLE_R, format.Swizzles.r);
 		glTexParameteri(target, GL_TEXTURE_SWIZZLE_G, format.Swizzles.g);
 		glTexParameteri(target, GL_TEXTURE_SWIZZLE_B, format.Swizzles.b);
 		glTexParameteri(target, GL_TEXTURE_SWIZZLE_A, format.Swizzles.a);
 
 		// Set filters
-		if (miplevels == 1) {
+		if (mipLevels == 1) {
 			glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 		}
 		else {
@@ -732,35 +744,40 @@ void r_tex_c::Upload(image_c& img, int flags)
 		}
 
 		if (isTextureArray)
-			glTexStorage3D(target, miplevels, format.Internal, extent.x, extent.y, layers);
+			glTexStorage3D(target, mipLevels, format.Internal, extent.x, extent.y, stackLayers);
 		else
-			glTexStorage2D(target, miplevels, format.Internal, extent.x, extent.y);
+			glTexStorage2D(target, mipLevels, format.Internal, extent.x, extent.y);
 	}
 	else {
 		glBindTexture(target, texId);
 	}
 
-	for (int layer = 0; layer < layers; ++layer) {
-		for (int miplevel = 0; miplevel < miplevels; ++miplevel) {
+	if (auto* src = std::get_if<AugmentableSource>(&source)) {
+		for (const auto& region : src->uploadRegions) {
+			glTexSubImage3D(target, 0, region.offset.x, region.offset.y, 0, region.extent.x, region.extent.y, 1, format.External, format.Type, region.data.get());
+		}
+		src->uploadRegions.clear();
+	}
+	else {
+		const auto& tex = img->tex;
+		for (int layer = 0; layer < stackLayers; ++layer) {
+			for (int mipLevel = 0; mipLevel < mipLevels; ++mipLevel) {
+				const auto extent = tex.extent(mipLevel);
 
-			const auto extent = tex.extent(miplevel);
-
-			const int up_w = extent.x;
-			const int up_h = extent.y;
-
-			// Upload the mipmap
-			uploadedBytes += tex.size(miplevel);
-			const auto* data = tex.data(layer, 0, miplevel);
-			if (is_compressed(tex.format()))
-				if (isTextureArray)
-					glCompressedTexSubImage3D(target, miplevel, 0, 0, layer, extent.x, extent.y, 1, format.Internal, (GLsizei)tex.size(miplevel), data);
+				// Upload the mipmap
+				uploadedBytes += tex.size(mipLevel);
+				const auto* data = tex.data(layer, 0, mipLevel);
+				if (is_compressed(tex.format()))
+					if (isTextureArray)
+						glCompressedTexSubImage3D(target, mipLevel, 0, 0, layer, extent.x, extent.y, 1, format.Internal, (GLsizei)tex.size(mipLevel), data);
+					else
+						glCompressedTexSubImage2D(target, mipLevel, 0, 0, extent.x, extent.y, format.Internal, (GLsizei)tex.size(mipLevel), data);
 				else
-					glCompressedTexSubImage2D(target, miplevel, 0, 0, extent.x, extent.y, format.Internal, (GLsizei)tex.size(miplevel), data);
-			else
-				if (isTextureArray)
-					glTexSubImage3D(target, miplevel, 0, 0, layer, extent.x, extent.y, 1, format.External, format.Type, data);
-				else
-					glTexSubImage2D(target, miplevel, 0, 0, extent.x, extent.y, format.External, format.Type, data);
+					if (isTextureArray)
+						glTexSubImage3D(target, mipLevel, 0, 0, layer, extent.x, extent.y, 1, format.External, format.Type, data);
+					else
+						glTexSubImage2D(target, mipLevel, 0, 0, extent.x, extent.y, format.External, format.Type, data);
+			}
 		}
 	}
 	gpuSerial = cpuSerial;

@@ -28,19 +28,30 @@ public:
 		Augmentable,
 	};
 
+	struct UploadRegion
+	{
+		glm::ivec2 offset;
+		glm::ivec2 extent;
+		std::unique_ptr<std::byte[]> data;
+	};
+
 	struct StaticSource
 	{
 		std::filesystem::path fileName;
+		// TODO(zao): figure out how to handle mipmaps and other load-time coercions, do we perform those at upload time or squirrel them away in here?
+		std::unique_ptr<image_c> img;
 	};
 
 	struct RefreshableSource
 	{
+		// TODO(zao): maybe use an update region here instead so that there's not multiple types of formats/extents around?
 		std::unique_ptr<image_c> img;
 	};
 
 	struct AugmentableSource
 	{
 		glm::ivec2 extent;
+		std::vector<UploadRegion> uploadRegions;
 	};
 
 	using RuntimeSource = std::variant<StaticSource, RefreshableSource, AugmentableSource>;
@@ -61,9 +72,16 @@ public:
 	std::string fileName;
 	std::atomic<dword> fileWidth;
 	std::atomic<dword> fileHeight;
-	std::unique_ptr<image_c> img;
+	
+	RuntimeSource source;
+
 	GLenum target{};
+	gli::format format{};
+	gli::swizzles swizzles{};
+	gli::extent2d extent{};
 	size_t stackLayers = 1;
+	size_t mipLevels = 1;
+
 	TextureKind kind{};
 	uint32_t cpuSerial{};
 	uint32_t gpuSerial{};
@@ -84,13 +102,13 @@ public:
 
 	void	AppendRect(glm::ivec2 offset, glm::ivec2 size, std::unique_ptr<std::byte[]> data);
 
-	static void PerformUpload(r_tex_c*);
+	void	PerformUpload();
 
 private:
 	class t_manager_c* manager;
 	class r_renderer_c* renderer;
 	void	Init(class r_ITexManager* manager, RuntimeSource&& source, int flags);
-	void	Upload(image_c& img, int flags);
+	void	Upload(int flags);
 	std::unique_ptr<image_c> BuildMipSet(std::unique_ptr<image_c> img);
 };
 
